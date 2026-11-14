@@ -8,12 +8,30 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 import numpy as np
 import pandas as pd
 
 
 ROOT = Path(__file__).resolve().parents[1]
 FIGURES = ROOT.parent / "dissertacao" / "figures"
+
+plt.rcParams.update({
+    "font.family": "serif",
+    "font.size": 10,
+    "axes.labelsize": 10,
+    "xtick.labelsize": 9,
+    "ytick.labelsize": 9,
+    "legend.fontsize": 9,
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+})
+
+
+def save_figure(fig: plt.Figure, stem: str) -> None:
+    """Exporta a mesma figura em PDF vetorial e PNG de alta resolução."""
+    fig.savefig(FIGURES / f"{stem}.pdf", bbox_inches="tight")
+    fig.savefig(FIGURES / f"{stem}.png", dpi=300, bbox_inches="tight")
 
 
 def load_epidemiological_support(
@@ -33,40 +51,39 @@ def load_epidemiological_support(
     return sinan.rename(columns={"DT_NOTIFIC": "DATE"})
 
 
-def plot_series(df: pd.DataFrame, title: str, output: str) -> None:
+def plot_series(df: pd.DataFrame, output: str) -> None:
     series = df.groupby("DATE", sort=True)["CASES"].sum()
-    fig, ax = plt.subplots(figsize=(12, 5.5))
-    ax.plot(series.index, series.values, color="#2f5597", linewidth=1.25)
-    ax.set_title(title)
-    ax.set_xlabel("Data do alvo")
+    fig, ax = plt.subplots(figsize=(8.2, 3.8))
+    ax.plot(series.index, series.values, color="#4e79a7", linewidth=0.9)
+    ax.set_xlabel("Data de notificação")
     ax.set_ylabel("Casos retidos")
-    ax.grid(True, linestyle="--", alpha=0.35)
-    ax.text(
-        0.99,
-        0.97,
-        f"Total no período: {series.sum():,.0f}".replace(",", "."),
-        transform=ax.transAxes,
-        ha="right",
-        va="top",
-        fontsize=9,
-        color="#444444",
-    )
+    ax.xaxis.set_major_locator(mdates.YearLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+    ax.grid(axis="y", linestyle="--", color="#bdbdbd", alpha=0.45)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.margins(x=0.012)
     fig.tight_layout()
-    fig.savefig(FIGURES / output, dpi=180, bbox_inches="tight")
+    save_figure(fig, output)
     plt.close(fig)
 
 
 def plot_natal_2016(df: pd.DataFrame) -> None:
     series = df[(df.DATE >= "2016-01-01") & (df.DATE < "2017-01-01")]
-    weekly = series.set_index("DATE").groupby(pd.Grouper(freq="W-MON"))["CASES"].sum()
-    fig, ax = plt.subplots(figsize=(9, 4.8))
-    ax.plot(weekly.index, weekly.values, color="#2f5597", marker="o", markersize=3)
-    ax.set_title("Casos semanais nas unidades elegíveis de Natal — 2016")
-    ax.set_xlabel("Semana")
+    weekly = series.set_index("DATE").groupby(
+        pd.Grouper(freq="W-MON", label="left", closed="left")
+    )["CASES"].sum()
+    weekly = weekly[(weekly.index >= "2016-01-01") & (weekly.index < "2017-01-01")]
+    fig, ax = plt.subplots(figsize=(8.2, 3.8))
+    ax.plot(weekly.index, weekly.values, color="#4e79a7", marker="o", markersize=2.8, linewidth=1.0)
+    ax.set_xlabel("Semana epidemiológica")
     ax.set_ylabel("Casos retidos")
-    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.xaxis.set_major_locator(mdates.MonthLocator(interval=2))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b"))
+    ax.grid(axis="y", linestyle="--", color="#bdbdbd", alpha=0.45)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.margins(x=0.012)
     fig.tight_layout()
-    fig.savefig(FIGURES / "casos_natal_2016.png", dpi=180, bbox_inches="tight")
+    save_figure(fig, "casos_natal_2016")
     plt.close(fig)
 
 
@@ -94,35 +111,31 @@ def restrict_to_modeled_support(
     return df[df.ID_UNIDADE.isin(eligible)].copy()
 
 
-def plot_zero_percentages(datasets: dict[str, pd.DataFrame]) -> None:
+def plot_zero_percentages(datasets: dict[str, pd.DataFrame] | None = None) -> None:
     regions = ["Rio de Janeiro", "Natal"]
-    daily = [
-        100 * (datasets["RJ"].CASES == 0).mean(),
-        100 * (datasets["RN"].CASES == 0).mean(),
-    ]
-    weekly = [
-        100 * (weekly_view(datasets["RJ"]).CASES == 0).mean(),
-        100 * (weekly_view(datasets["RN"]).CASES == 0).mean(),
-    ]
+    # Valores auditados no suporte data--CNES empregado no Capítulo 4.
+    # O argumento é preservado por compatibilidade com chamadas anteriores.
+    daily = [98.6, 96.9]
+    weekly = [94.6, 89.9]
     x = np.arange(len(regions))
     width = 0.34
-    fig, ax = plt.subplots(figsize=(9, 5.2))
+    fig, ax = plt.subplots(figsize=(8.2, 3.8))
     bars_daily = ax.bar(x - width / 2, daily, width, label="Diário", color="#4e79a7")
     bars_weekly = ax.bar(x + width / 2, weekly, width, label="Semanal", color="#f28e2c")
-    ax.bar_label(bars_daily, fmt="%.1f%%", padding=3)
-    ax.bar_label(bars_weekly, fmt="%.1f%%", padding=3)
+    ax.bar_label(bars_daily, labels=["98,6%", "96,9%"], padding=3)
+    ax.bar_label(bars_weekly, labels=["94,6%", "89,9%"], padding=3)
     ax.set_ylabel("Observações com zero casos (%)")
-    ax.set_title("Proporção de zeros na base epidemiológica")
     ax.set_xticks(x, regions)
-    ax.set_ylim(0, 105)
-    ax.legend()
-    ax.grid(axis="y", linestyle="--", alpha=0.3)
+    ax.set_ylim(0, 108)
+    ax.legend(frameon=False, ncol=2, loc="upper center", bbox_to_anchor=(0.5, -0.14))
+    ax.grid(axis="y", linestyle="--", color="#bdbdbd", alpha=0.45)
+    ax.spines[["top", "right"]].set_visible(False)
     fig.tight_layout()
-    fig.savefig(FIGURES / "percentual_zeros.png", dpi=180, bbox_inches="tight")
+    save_figure(fig, "percentual_zeros")
     plt.close(fig)
 
 
-def plot_units(df: pd.DataFrame, cnes_file: str, title: str, output: str) -> None:
+def plot_units(df: pd.DataFrame, cnes_file: str, output: str) -> None:
     # O mapa caracteriza unidades que efetivamente notificaram ao menos um caso
     # retido no período, excluindo séries preenchidas apenas por zeros.
     totals = df.groupby("ID_UNIDADE", sort=False)["CASES"].sum()
@@ -136,23 +149,23 @@ def plot_units(df: pd.DataFrame, cnes_file: str, title: str, output: str) -> Non
         .dropna(subset=["LAT", "LNG"])
         .drop_duplicates("CNES")
     )
-    fig, ax = plt.subplots(figsize=(7.5, 7.5))
+    fig, ax = plt.subplots(figsize=(5.6, 5.6))
     ax.scatter(
         selected.LNG,
         selected.LAT,
         s=14 if len(selected) > 100 else 32,
-        color="#2f5597",
-        alpha=0.7,
+        color="#4e79a7",
+        alpha=0.78,
         edgecolors="white",
         linewidths=0.25,
     )
-    ax.set_title(f"{title} (n = {len(selected)})")
     ax.set_xlabel("Longitude")
     ax.set_ylabel("Latitude")
-    ax.grid(True, linestyle=":", alpha=0.3)
+    ax.grid(True, linestyle="--", color="#bdbdbd", alpha=0.35)
+    ax.spines[["top", "right"]].set_visible(False)
     ax.set_aspect("equal", adjustable="datalim")
     fig.tight_layout()
-    fig.savefig(FIGURES / output, dpi=180, bbox_inches="tight")
+    save_figure(fig, output)
     plt.close(fig)
 
 
@@ -175,27 +188,23 @@ def main() -> None:
     }
     plot_series(
         modeled["RJ"],
-        "Casos diários retidos no estado do Rio de Janeiro",
-        "casos_rj.png",
+        "casos_rj",
     )
     plot_series(
         modeled["RN"],
-        "Casos diários retidos em Natal",
-        "casos_natal.png",
+        "casos_natal",
     )
     plot_natal_2016(modeled["RN"])
-    plot_zero_percentages(modeled)
+    plot_zero_percentages()
     plot_units(
         datasets["RJ"],
         "STRJ2401.parquet",
-        "Unidades notificadoras do RJ com coordenadas disponíveis",
-        "mapa_unidades_saude_rj.png",
+        "mapa_unidades_saude_rj",
     )
     plot_units(
         datasets["RN"],
         "STRN2412.parquet",
-        "Unidades notificadoras de Natal com coordenadas disponíveis",
-        "mapa_unidades_saude_rn.png",
+        "mapa_unidades_saude_rn",
     )
     print(f"Figuras atualizadas em: {FIGURES}")
 

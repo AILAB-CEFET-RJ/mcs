@@ -81,6 +81,9 @@ class RunConfig:
     count_weight: float
     occurrence_threshold: float
     pos_weight: float
+    pos_weight_scope: str
+    norm_type: str
+    recalibrate_batchnorm: bool
     dataset_dir: str
     grid_h: int
     grid_w: int
@@ -357,6 +360,7 @@ def compute_auto_pos_weight(
     requested: float,
     device: torch.device,
     observation_mask: torch.Tensor | None = None,
+    scope: str = "full-series",
 ) -> torch.Tensor | None:
     if requested < 0:
         return None
@@ -364,6 +368,12 @@ def compute_auto_pos_weight(
         value = float(requested)
     else:
         y = train_dataset._targets  # noqa: SLF001
+        if scope == "train-anchors":
+            anchors = np.asarray(train_dataset._anchors, dtype=np.int64)  # noqa: SLF001
+            offsets = np.arange(1, int(train_dataset.output_steps) + 1, dtype=np.int64)
+            y = y[(anchors[:, None] + offsets[None, :]).reshape(-1)]
+        elif scope != "full-series":
+            raise ValueError(f"escopo de pos_weight desconhecido: {scope}")
         if observation_mask is None:
             valid = np.ones_like(y, dtype=bool)
         else:
@@ -373,8 +383,35 @@ def compute_auto_pos_weight(
         total = float(valid.sum())
         negatives = total - positives
         value = negatives / max(positives, 1.0)
-    LOG.info("BCE pos_weight=%.4f", value)
+    LOG.info("BCE pos_weight=%.4f scope=%s", value, scope)
     return torch.tensor(value, dtype=torch.float32, device=device)
+
+
+@torch.no_grad()
+def recalibrate_batchnorm_statistics(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+) -> int:
+    """Re-estimate BatchNorm running statistics on training inputs only."""
+    layers = [module for module in model.modules() if isinstance(module, torch.nn.BatchNorm3d)]
+    if not layers:
+        raise RuntimeError("recalibração solicitada, mas o modelo não contém BatchNorm3d")
+    original_momenta = [layer.momentum for layer in layers]
+    for layer in layers:
+        layer.reset_running_stats()
+        layer.momentum = None
+    model.train()
+    batches = 0
+    for batch in loader:
+        inputs, _ = to_model_tensors(batch, device)
+        model(inputs)
+        batches += 1
+    model.eval()
+    for layer, momentum in zip(layers, original_momenta):
+        layer.momentum = momentum
+    LOG.info("BatchNorm recalibrada em %d lotes de treino (%d camadas)", batches, len(layers))
+    return batches
 
 
 def train_one_epoch(
@@ -613,6 +650,23 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="BCE pos_weight: 0=auto neg/pos; >0 valor fixo; <0 desativa",
     )
+    parser.add_argument(
+        "--pos-weight-scope",
+        choices=["full-series", "train-anchors"],
+        default="full-series",
+        help="Universo usado no cálculo automático do peso positivo",
+    )
+    parser.add_argument(
+        "--norm-type",
+        choices=["batch", "group", "instance"],
+        default="batch",
+        help="Normalização 3D; batch preserva o protocolo histórico",
+    )
+    parser.add_argument(
+        "--recalibrate-batchnorm",
+        action="store_true",
+        help="Reestima estatísticas da BatchNorm no treino após o ajuste",
+    )
     parser.add_argument("--output-dir", default="")
     parser.add_argument(
         "--mask-policy",
@@ -699,7 +753,9 @@ def main() -> int:
         active_mask = make_active_mask(train_ds, device)
         observation_mask = None
     pos_weight_tensor = (
-        compute_auto_pos_weight(train_ds, args.pos_weight, device, observation_mask)
+        compute_auto_pos_weight(
+            train_ds, args.pos_weight, device, observation_mask, args.pos_weight_scope
+        )
         if args.loss == "hurdle_poisson" else None
     )
 
@@ -733,6 +789,7 @@ def main() -> int:
             dropout=args.dropout,
             height=args.grid_h,
             width=args.grid_w,
+            norm_type=args.norm_type,
         ).to(device)
     elif args.model == "official-r-hurdle":
         if args.loss != "hurdle_poisson":
@@ -754,6 +811,7 @@ def main() -> int:
             dropout=args.dropout,
             height=args.grid_h,
             width=args.grid_w,
+            norm_type=args.norm_type,
         ).to(device)
     elif args.model == "upstream-r":
         if args.temporal_layers != args.spatial_layers:
@@ -916,6 +974,16 @@ def main() -> int:
             break
 
     if val_loader is None:
+        if args.recalibrate_batchnorm:
+            recalibrate_batchnorm_statistics(model, train_loader, device)
+            checkpoint = {
+                "model_state_dict": model.state_dict(),
+                "config": asdict(cfg),
+                "epoch": args.epochs,
+                "training_mode": "final-refit",
+                "batchnorm_recalibrated": True,
+            }
+            torch.save(checkpoint, outdir / "last.pt")
         torch.save(checkpoint, outdir / "final.pt")
         LOG.info("Reajuste final concluído em %d épocas congeladas; sem validação/early stopping", args.epochs)
     else:

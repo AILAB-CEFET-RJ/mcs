@@ -103,6 +103,7 @@ def build_model(config: dict) -> torch.nn.Module:
             dropout=float(config.get("dropout", 0.1)),
             height=grid_h,
             width=grid_w,
+            norm_type=str(config.get("norm_type", "batch")),
         )
     if model_name == "official-r-hurdle":
         return STConvS2SOfficialRHurdleGrid(
@@ -115,6 +116,7 @@ def build_model(config: dict) -> torch.nn.Module:
             dropout=float(config.get("dropout", 0.1)),
             height=grid_h,
             width=grid_w,
+            norm_type=str(config.get("norm_type", "batch")),
         )
     if model_name == "upstream-r":
         return STConvS2SUpstreamRGrid(
@@ -153,6 +155,20 @@ def write_metrics(metrics: dict[str, float], outdir: Path, split: str) -> None:
         writer = csv.DictWriter(f, fieldnames=sorted(metrics))
         writer.writeheader()
         writer.writerow(metrics)
+
+
+def average_precision_binary(labels: np.ndarray, scores: np.ndarray) -> float:
+    """Average precision (area under the precision-recall step curve)."""
+    labels = np.asarray(labels, dtype=bool).reshape(-1)
+    scores = np.asarray(scores, dtype=float).reshape(-1)
+    positives = int(labels.sum())
+    if positives == 0:
+        return float("nan")
+    order = np.argsort(-scores, kind="stable")
+    ranked = labels[order]
+    cumulative_tp = np.cumsum(ranked)
+    precision = cumulative_tp / np.arange(1, len(ranked) + 1)
+    return float(precision[ranked].sum() / positives)
 
 
 @torch.no_grad()
@@ -207,7 +223,15 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict[str, float]:
             epidemiological_scaler_path=dataset_path / f"scaler_epi_lag{int(config.get('lag_count', 6))}.npz",
         )
         train_ds = CausalEpidemiologicalTensorDataset(anchor_indices=dataset_path / "train_anchor_indices.npy", **common)
-        artifact_split = "confirmation" if args.split == "final2019" else args.split
+        # Contratos finais novos armazenam explicitamente ``final2019``. O
+        # fallback ``confirmation`` preserva a leitura dos artefatos legados
+        # de desenvolvimento usados no experimento original de Natal.
+        requested_anchors = dataset_path / f"{args.split}_anchor_indices.npy"
+        artifact_split = (
+            args.split
+            if requested_anchors.is_file()
+            else ("confirmation" if args.split == "final2019" else args.split)
+        )
         eval_ds = CausalEpidemiologicalTensorDataset(anchor_indices=dataset_path / f"{artifact_split}_anchor_indices.npy", **common)
     elif (dataset_path / "train_features.npy").is_file():
         dataset_kwargs = {
@@ -234,7 +258,13 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict[str, float]:
     )
     active_mask = observation_mask if observation_mask is not None else make_active_mask(train_ds, device)
     pos_weight_tensor = (
-        compute_auto_pos_weight(train_ds, float(config.get("pos_weight", 0.0)), device, observation_mask)
+        compute_auto_pos_weight(
+            train_ds,
+            float(config.get("pos_weight", 0.0)),
+            device,
+            observation_mask,
+            str(config.get("pos_weight_scope", "full-series")),
+        )
         if loss_name == "hurdle_poisson"
         else None
     )
@@ -259,6 +289,8 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict[str, float]:
     pred_chunks: list[np.ndarray] = []
     rounded_chunks: list[np.ndarray] = []
     target_chunks: list[np.ndarray] = []
+    occurrence_chunks: list[np.ndarray] = []
+    rate_chunks: list[np.ndarray] = []
     anchor_dates: list[str] = []
 
     for i, batch in enumerate(loader, start=1):
@@ -273,6 +305,13 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict[str, float]:
         losses.append(float(loss.detach().cpu()))
 
         pred_counts = pred_to_counts(pred, loss_name, occurrence_threshold)
+        if isinstance(pred, dict):
+            occurrence_chunks.append(
+                torch.sigmoid(pred["occ_logits"]).squeeze(1).detach().cpu().numpy().astype(np.float32)
+            )
+            rate_chunks.append(
+                torch.exp(pred["log_lambda"]).squeeze(1).detach().cpu().numpy().astype(np.float32)
+            )
         pred_rounded = torch.round(pred_counts).clamp_min(0.0)
         update_metric_pair(acc_continuous, acc_rounded, pred_counts, target, active_mask)
 
@@ -293,14 +332,39 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict[str, float]:
     pred_arr = np.concatenate(pred_chunks, axis=0)
     rounded_arr = np.concatenate(rounded_chunks, axis=0)
     target_arr = np.concatenate(target_chunks, axis=0)
-    np.savez_compressed(
-        outdir / f"predictions_{args.split}.npz",
+    arrays = dict(
         pred_counts=pred_arr,
         pred_rounded=rounded_arr,
         target=target_arr,
         anchor_dates=np.asarray(anchor_dates),
         horizons=np.arange(1, int(config.get("output_steps", 28)) + 1, dtype=np.int16),
     )
+    if occurrence_chunks:
+        occurrence_arr = np.concatenate(occurrence_chunks, axis=0)
+        rate_arr = np.concatenate(rate_chunks, axis=0)
+        arrays["occurrence_probability"] = occurrence_arr
+        arrays["poisson_rate"] = rate_arr
+        spatial_mask = active_mask.squeeze().detach().cpu().numpy().astype(bool)
+        for horizon_index in [-1, *range(target_arr.shape[1])]:
+            suffix = "all" if horizon_index == -1 else f"h{horizon_index + 1}"
+            target_view = target_arr[:, :, spatial_mask] if horizon_index == -1 else target_arr[:, horizon_index, spatial_mask]
+            probability_view = occurrence_arr[:, :, spatial_mask] if horizon_index == -1 else occurrence_arr[:, horizon_index, spatial_mask]
+            rate_view = rate_arr[:, :, spatial_mask] if horizon_index == -1 else rate_arr[:, horizon_index, spatial_mask]
+            labels = target_view > 0
+            decisions = probability_view >= occurrence_threshold
+            true_positive = int(np.logical_and(decisions, labels).sum())
+            predicted_positive = int(decisions.sum())
+            actual_positive = int(labels.sum())
+            metrics[f"occurrence_precision_{suffix}"] = true_positive / max(predicted_positive, 1)
+            metrics[f"occurrence_recall_{suffix}"] = true_positive / max(actual_positive, 1)
+            metrics[f"occurrence_pr_auc_{suffix}"] = average_precision_binary(labels, probability_view)
+            metrics[f"predicted_positive_fraction_{suffix}"] = float(decisions.mean())
+            metrics[f"observed_positive_fraction_{suffix}"] = float(labels.mean())
+            metrics[f"rate_mae_positive_{suffix}"] = float(
+                np.mean(np.abs(rate_view[labels] - target_view[labels]))
+            )
+        write_metrics(metrics, outdir, args.split)
+    np.savez_compressed(outdir / f"predictions_{args.split}.npz", **arrays)
 
     LOG.info("Amostras avaliadas: %d", metrics["n_samples"])
     LOG.info("%s_loss=%.6f", args.split, metrics[f"{args.split}_loss"])

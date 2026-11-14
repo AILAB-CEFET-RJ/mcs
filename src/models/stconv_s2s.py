@@ -50,6 +50,24 @@ def _triple_kernel(kernel_size: int | tuple[int, int, int] | list[int]) -> list[
     return values
 
 
+def make_norm3d(channels: int, norm_type: str = "batch") -> nn.Module:
+    """Construct a 3-D normalization layer for controlled diagnostics.
+
+    ``batch`` preserves the historical implementation. ``group`` and
+    ``instance`` avoid accumulated running statistics at inference time.
+    """
+    if norm_type == "batch":
+        return nn.BatchNorm3d(channels)
+    if norm_type == "instance":
+        return nn.InstanceNorm3d(channels, affine=True, track_running_stats=False)
+    if norm_type == "group":
+        groups = min(4, channels)
+        while channels % groups != 0:
+            groups -= 1
+        return nn.GroupNorm(groups, channels)
+    raise ValueError(f"normalização 3D desconhecida: {norm_type}")
+
+
 class ConvNormAct(nn.Module):
     """3D convolution followed by BatchNorm and LeakyReLU."""
 
@@ -176,17 +194,18 @@ class OfficialRNet(nn.Module):
         out_channels: int,
         kernel_size: list[int],
         bias: bool = False,
+        norm_type: str = "batch",
     ) -> None:
         super().__init__()
         self.temporal_kernel_value = int(kernel_size[0])
         self.conv = nn.Sequential(
             nn.Conv3d(in_channels, out_channels, kernel_size=kernel_size, bias=bias),
-            nn.BatchNorm3d(out_channels),
+            make_norm3d(out_channels, norm_type),
             nn.LeakyReLU(inplace=True),
         )
         self.conv_k2 = nn.Sequential(
             nn.Conv3d(in_channels, out_channels, kernel_size=[2, 1, 1], bias=bias),
-            nn.BatchNorm3d(out_channels),
+            make_norm3d(out_channels, norm_type),
             nn.LeakyReLU(inplace=True),
         )
         self.pad_k2 = nn.ReplicationPad3d((0, 0, 0, 0, 0, 1))
@@ -215,6 +234,7 @@ class OfficialTemporalReversedBlock(nn.Module):
         out_channels: int,
         dropout_rate: float,
         step: int,
+        norm_type: str = "batch",
     ) -> None:
         super().__init__()
         self.dropout_rate = dropout_rate
@@ -236,6 +256,7 @@ class OfficialTemporalReversedBlock(nn.Module):
                     intermed_channels,
                     kernel_size=temporal_kernel_size,
                     bias=False,
+                    norm_type=norm_type,
                 )
             )
             self.dropout_layers.append(nn.Dropout(dropout_rate))
@@ -262,6 +283,7 @@ class OfficialSpatialBlock(nn.Module):
         in_channels: int,
         out_channels: int,
         dropout_rate: float,
+        norm_type: str = "batch",
     ) -> None:
         super().__init__()
         self.dropout_rate = dropout_rate
@@ -286,7 +308,7 @@ class OfficialSpatialBlock(nn.Module):
                         padding=spatial_padding,
                         bias=False,
                     ),
-                    nn.BatchNorm3d(intermed_channels),
+                    make_norm3d(intermed_channels, norm_type),
                     nn.LeakyReLU(inplace=True),
                 )
             )
@@ -332,6 +354,7 @@ class STConvS2SOfficialRGrid(nn.Module):
         num_layers: int = 2,
         kernel_size: int = 3,
         dropout: float = 0.10,
+        norm_type: str = "batch",
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -349,6 +372,7 @@ class STConvS2SOfficialRGrid(nn.Module):
             out_channels=hidden_channels,
             dropout_rate=dropout,
             step=t_out,
+            norm_type=norm_type,
         )
         self.spatial_block = OfficialSpatialBlock(
             num_layers=num_layers,
@@ -356,6 +380,7 @@ class STConvS2SOfficialRGrid(nn.Module):
             in_channels=hidden_channels,
             out_channels=hidden_channels,
             dropout_rate=dropout,
+            norm_type=norm_type,
         )
         padding = kernel_size // 2
         self.conv_final = nn.Conv3d(
@@ -406,6 +431,7 @@ class STConvS2SOfficialRHurdleGrid(nn.Module):
         num_layers: int = 2,
         kernel_size: int = 3,
         dropout: float = 0.10,
+        norm_type: str = "batch",
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -422,6 +448,7 @@ class STConvS2SOfficialRHurdleGrid(nn.Module):
             out_channels=hidden_channels,
             dropout_rate=dropout,
             step=t_out,
+            norm_type=norm_type,
         )
         self.spatial_block = OfficialSpatialBlock(
             num_layers=num_layers,
@@ -429,6 +456,7 @@ class STConvS2SOfficialRHurdleGrid(nn.Module):
             in_channels=hidden_channels,
             out_channels=hidden_channels,
             dropout_rate=dropout,
+            norm_type=norm_type,
         )
         padding = kernel_size // 2
         self.occ_head = nn.Conv3d(
