@@ -70,6 +70,10 @@ def main() -> None:
     p.add_argument("--output-dir", required=True)
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument(
+        "--save-raw-outputs", action="store_true",
+        help="preserva p, lambda e alvo da validação para calibração pós-processada",
+    )
     p.add_argument("--thresholds", default="0.05,0.10,0.15,0.20,0.25,0.30,0.35,0.40,0.45,0.50,0.55,0.60,0.65,0.70,0.75,0.80,0.85,0.90,0.95")
     args = p.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
@@ -153,6 +157,17 @@ def main() -> None:
         })
     best = min(rows, key=lambda row: (row["mae_h1"], row["rmse_h1"], row["threshold"]))
     out = Path(args.output_dir); out.mkdir(parents=True, exist_ok=True)
+    if args.save_raw_outputs:
+        np.savez_compressed(
+            out / "validation_raw_outputs.npz",
+            occurrence_probability=probability.astype(np.float32),
+            poisson_rate=rate.astype(np.float32),
+            target=target.astype(np.float32),
+            observation_mask=ds.observation_mask.astype(bool),
+            anchor_indices=anchors,
+            anchor_dates=dates[anchors],
+            horizons=np.asarray(horizons, dtype=np.int64),
+        )
     with (out / "threshold_sweep.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
     checkpoint_path = Path(args.checkpoint).resolve()
