@@ -44,6 +44,7 @@ from models.stconv_s2s import (  # noqa: E402
     STConvS2SGrid,
     STConvS2SOfficialRGrid,
     STConvS2SOfficialRHurdleGrid,
+    STConvS2SOfficialRNegativeBinomialGrid,
     STConvS2SUpstreamRGrid,
     STConvS2SUpstreamRHurdleGrid,
     count_parameters,
@@ -83,6 +84,11 @@ class RunConfig:
     pos_weight: float
     pos_weight_scope: str
     norm_type: str
+    norm_groups: int
+    output_link: str
+    direct_history_channel: int
+    direct_history_mean: float
+    direct_history_std: float
     recalibrate_batchnorm: bool
     dataset_dir: str
     grid_h: int
@@ -223,6 +229,20 @@ def compute_loss(
     if loss_name == "poisson_nll_log":
         element = F.poisson_nll_loss(pred, target, log_input=True, full=False, reduction="none")
         return masked_mean(element, observation_mask)
+    if loss_name == "negative_binomial_nll":
+        if not isinstance(pred, dict) or not {"log_mu", "log_alpha"} <= set(pred):
+            raise TypeError("negative_binomial_nll espera log_mu e log_alpha")
+        mu = torch.exp(pred["log_mu"].clamp(max=20.0))
+        alpha = F.softplus(pred["log_alpha"]) + 1e-6
+        inv_alpha = alpha.reciprocal()
+        element = -(
+            torch.lgamma(target + inv_alpha)
+            - torch.lgamma(inv_alpha)
+            - torch.lgamma(target + 1.0)
+            + inv_alpha * (torch.log(inv_alpha) - torch.log(inv_alpha + mu))
+            + target * (torch.log(mu.clamp_min(1e-12)) - torch.log(inv_alpha + mu))
+        )
+        return masked_mean(element, observation_mask)
     if loss_name == "mse_log1p":
         target_log = torch.log1p(target)
         return masked_mean(F.mse_loss(pred, target_log, reduction="none"), observation_mask)
@@ -245,6 +265,8 @@ def pred_to_counts(pred, loss_name: str, occurrence_threshold: float = 0.5) -> t
         return torch.where(occ_prob >= occurrence_threshold, counts, torch.zeros_like(counts))
     if loss_name == "poisson_nll_log":
         return torch.exp(pred).clamp_min(0.0)
+    if loss_name == "negative_binomial_nll":
+        return torch.exp(pred["log_mu"].clamp(max=20.0)).clamp_min(0.0)
     if "log1p" in loss_name:
         return torch.expm1(pred).clamp_min(0.0)
     return pred.clamp_min(0.0)
@@ -345,9 +367,15 @@ def maybe_limited(loader: Iterable, max_batches: int) -> Iterable:
 
 def assert_prediction_shape(pred, target: torch.Tensor) -> None:
     if isinstance(pred, dict):
-        for key in ("occ_logits", "log_lambda"):
+        if {"occ_logits", "log_lambda"} <= set(pred):
+            keys = ("occ_logits", "log_lambda")
+        elif {"log_mu", "log_alpha"} <= set(pred):
+            keys = ("log_mu", "log_alpha")
+        else:
+            raise AssertionError(f"Predição estruturada com chaves desconhecidas: {sorted(pred)}")
+        for key in keys:
             if key not in pred:
-                raise AssertionError(f"Predicao hurdle sem chave {key}")
+                raise AssertionError(f"Predição sem chave {key}")
             if tuple(pred[key].shape) != tuple(target.shape):
                 raise AssertionError(f"Predicao {key} retornou {tuple(pred[key].shape)}, esperado {tuple(target.shape)}")
         return
@@ -572,7 +600,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        choices=["minimal", "official-r", "official-r-hurdle", "upstream-r", "upstream-r-hurdle"],
+        choices=["minimal", "official-r", "official-r-hurdle", "official-r-negbin", "upstream-r", "upstream-r-hurdle"],
         default="official-r",
         help=(
             "minimal = sanity baseline local; official-r = port local; "
@@ -592,7 +620,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dropout", type=float, default=0.10)
     parser.add_argument(
         "--loss",
-        choices=["mse_log1p", "mae_log1p", "mse_raw", "mae_raw", "poisson_nll_log", "hurdle_poisson"],
+        choices=["mse_log1p", "mae_log1p", "mse_raw", "mae_raw", "poisson_nll_log", "negative_binomial_nll", "hurdle_poisson"],
         default="mse_log1p",
     )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -662,6 +690,11 @@ def parse_args() -> argparse.Namespace:
         default="batch",
         help="Normalização 3D; batch preserva o protocolo histórico",
     )
+    parser.add_argument("--norm-groups", type=int, default=0, help="0 usa a regra histórica; >0 fixa grupos da GroupNorm")
+    parser.add_argument("--output-link", choices=["identity", "softplus"], default="identity")
+    parser.add_argument("--direct-history-channel", type=int, default=-1)
+    parser.add_argument("--direct-history-mean", type=float, default=0.0)
+    parser.add_argument("--direct-history-std", type=float, default=1.0)
     parser.add_argument(
         "--recalibrate-batchnorm",
         action="store_true",
@@ -790,6 +823,8 @@ def main() -> int:
             height=args.grid_h,
             width=args.grid_w,
             norm_type=args.norm_type,
+            norm_groups=args.norm_groups or None,
+            output_link=args.output_link,
         ).to(device)
     elif args.model == "official-r-hurdle":
         if args.loss != "hurdle_poisson":
@@ -812,6 +847,20 @@ def main() -> int:
             height=args.grid_h,
             width=args.grid_w,
             norm_type=args.norm_type,
+            norm_groups=args.norm_groups or None,
+            direct_history_channel=(args.direct_history_channel if args.direct_history_channel >= 0 else None),
+            direct_history_mean=args.direct_history_mean,
+            direct_history_std=args.direct_history_std,
+        ).to(device)
+    elif args.model == "official-r-negbin":
+        if args.loss != "negative_binomial_nll":
+            raise ValueError("official-r-negbin exige --loss negative_binomial_nll")
+        model = STConvS2SOfficialRNegativeBinomialGrid(
+            in_channels=args.in_channels, hidden_channels=args.hidden_channels,
+            t_in=args.input_steps, t_out=args.output_steps,
+            num_layers=args.temporal_layers, kernel_size=3, dropout=args.dropout,
+            height=args.grid_h, width=args.grid_w, norm_type=args.norm_type,
+            norm_groups=args.norm_groups or None,
         ).to(device)
     elif args.model == "upstream-r":
         if args.temporal_layers != args.spatial_layers:
@@ -866,13 +915,8 @@ def main() -> int:
     with torch.no_grad():
         p0 = model(x0)
     if isinstance(p0, dict):
-        LOG.info(
-            "Contrato modelo: X %s -> occ %s, log_lambda %s; target %s",
-            tuple(x0.shape),
-            tuple(p0["occ_logits"].shape),
-            tuple(p0["log_lambda"].shape),
-            tuple(y0.shape),
-        )
+        shapes = {key: tuple(value.shape) for key, value in p0.items()}
+        LOG.info("Contrato modelo: X %s -> saídas %s; target %s", tuple(x0.shape), shapes, tuple(y0.shape))
     else:
         LOG.info("Contrato modelo: X %s -> pred %s; target %s", tuple(x0.shape), tuple(p0.shape), tuple(y0.shape))
     assert_prediction_shape(p0, y0)

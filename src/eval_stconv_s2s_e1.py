@@ -41,6 +41,7 @@ from models.stconv_s2s import (  # noqa: E402
     STConvS2SGrid,
     STConvS2SOfficialRGrid,
     STConvS2SOfficialRHurdleGrid,
+    STConvS2SOfficialRNegativeBinomialGrid,
     STConvS2SUpstreamRGrid,
     STConvS2SUpstreamRHurdleGrid,
     count_parameters,
@@ -104,6 +105,8 @@ def build_model(config: dict) -> torch.nn.Module:
             height=grid_h,
             width=grid_w,
             norm_type=str(config.get("norm_type", "batch")),
+            norm_groups=int(config.get("norm_groups", 0)) or None,
+            output_link=str(config.get("output_link", "identity")),
         )
     if model_name == "official-r-hurdle":
         return STConvS2SOfficialRHurdleGrid(
@@ -117,6 +120,18 @@ def build_model(config: dict) -> torch.nn.Module:
             height=grid_h,
             width=grid_w,
             norm_type=str(config.get("norm_type", "batch")),
+            norm_groups=int(config.get("norm_groups", 0)) or None,
+            direct_history_channel=(int(config.get("direct_history_channel", -1)) if int(config.get("direct_history_channel", -1)) >= 0 else None),
+            direct_history_mean=float(config.get("direct_history_mean", 0.0)),
+            direct_history_std=float(config.get("direct_history_std", 1.0)),
+        )
+    if model_name == "official-r-negbin":
+        return STConvS2SOfficialRNegativeBinomialGrid(
+            in_channels=in_channels, hidden_channels=int(config.get("hidden_channels", 16)),
+            t_in=t_in, t_out=t_out, num_layers=int(config.get("temporal_layers", 2)),
+            kernel_size=3, dropout=float(config.get("dropout", 0.1)),
+            height=grid_h, width=grid_w, norm_type=str(config.get("norm_type", "batch")),
+            norm_groups=int(config.get("norm_groups", 0)) or None,
         )
     if model_name == "upstream-r":
         return STConvS2SUpstreamRGrid(
@@ -291,6 +306,7 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict[str, float]:
     target_chunks: list[np.ndarray] = []
     occurrence_chunks: list[np.ndarray] = []
     rate_chunks: list[np.ndarray] = []
+    dispersion_chunks: list[np.ndarray] = []
     anchor_dates: list[str] = []
 
     for i, batch in enumerate(loader, start=1):
@@ -305,12 +321,19 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict[str, float]:
         losses.append(float(loss.detach().cpu()))
 
         pred_counts = pred_to_counts(pred, loss_name, occurrence_threshold)
-        if isinstance(pred, dict):
+        if isinstance(pred, dict) and "occ_logits" in pred:
             occurrence_chunks.append(
                 torch.sigmoid(pred["occ_logits"]).squeeze(1).detach().cpu().numpy().astype(np.float32)
             )
             rate_chunks.append(
                 torch.exp(pred["log_lambda"]).squeeze(1).detach().cpu().numpy().astype(np.float32)
+            )
+        elif isinstance(pred, dict) and "log_mu" in pred:
+            rate_chunks.append(
+                torch.exp(pred["log_mu"].clamp(max=20.0)).squeeze(1).detach().cpu().numpy().astype(np.float32)
+            )
+            dispersion_chunks.append(
+                torch.nn.functional.softplus(pred["log_alpha"]).squeeze(1).detach().cpu().numpy().astype(np.float32)
             )
         pred_rounded = torch.round(pred_counts).clamp_min(0.0)
         update_metric_pair(acc_continuous, acc_rounded, pred_counts, target, active_mask)
@@ -364,6 +387,9 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict[str, float]:
                 np.mean(np.abs(rate_view[labels] - target_view[labels]))
             )
         write_metrics(metrics, outdir, args.split)
+    elif dispersion_chunks:
+        arrays["negative_binomial_mean"] = np.concatenate(rate_chunks, axis=0)
+        arrays["negative_binomial_alpha"] = np.concatenate(dispersion_chunks, axis=0)
     np.savez_compressed(outdir / f"predictions_{args.split}.npz", **arrays)
 
     LOG.info("Amostras avaliadas: %d", metrics["n_samples"])
